@@ -1,4 +1,9 @@
-"""Tiny SQLite phrasebook. Single local user for now (no auth)."""
+"""Phrasebook and sound-tracker storage. Single local user for now (no auth).
+
+SQLite by default (a file in backend/data, great for local work). When DATABASE_URL is set to a
+Postgres connection string, the same tables live in Postgres instead, so data survives restarts and
+redeploys on hosts with an ephemeral disk (such as Render's free plan).
+"""
 
 import json
 import sqlite3
@@ -7,52 +12,130 @@ from contextlib import contextmanager
 from .config import settings
 
 DB_PATH = settings.data_dir / "softutter.db"
+DATABASE_URL = settings.database_url
+USE_PG = DATABASE_URL.startswith(("postgres://", "postgresql://"))
+if DATABASE_URL and not USE_PG:
+    # Fail loudly: silently falling back to SQLite would lose data on every redeploy.
+    raise RuntimeError("DATABASE_URL must start with postgresql:// (or postgres://).")
+
 STATUSES = ("new", "echo", "own")
 SOUND_OUTCOMES = ("seen", "clear", "care")
 
 
+def backend() -> str:
+    return "postgres" if USE_PG else "sqlite"
+
+
+class _Conn:
+    """Runs the same SQL (written with ? placeholders) on SQLite or Postgres."""
+
+    def __init__(self, conn, pg: bool):
+        self._conn = conn
+        self._pg = pg
+
+    def _sql(self, sql: str) -> str:
+        return sql.replace("?", "%s") if self._pg else sql
+
+    def execute(self, sql: str, params=()):
+        return self._conn.execute(self._sql(sql), params)
+
+    def executemany(self, sql: str, rows):
+        cur = self._conn.cursor()
+        cur.executemany(self._sql(sql), rows)
+        return cur
+
+    def insert_id(self, sql: str, params=()) -> int:
+        """Run an INSERT and return the new row's id."""
+        if self._pg:
+            return self.execute(sql + " RETURNING id", params).fetchone()["id"]
+        return self.execute(sql, params).lastrowid
+
+
 @contextmanager
 def db():
-    conn = sqlite3.connect(DB_PATH)
-    conn.row_factory = sqlite3.Row
+    if USE_PG:
+        try:
+            import psycopg
+            from psycopg.rows import dict_row
+        except ImportError as exc:  # pragma: no cover - only without the dependency
+            raise RuntimeError("DATABASE_URL is set but psycopg is not installed: pip install -r requirements.txt") from exc
+        conn = psycopg.connect(DATABASE_URL, row_factory=dict_row, connect_timeout=15)
+    else:
+        conn = sqlite3.connect(DB_PATH)
+        conn.row_factory = sqlite3.Row
     try:
-        yield conn
+        yield _Conn(conn, USE_PG)
         conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
     finally:
         conn.close()
 
 
+_SQLITE_DDL = (
+    """CREATE TABLE IF NOT EXISTS phrases (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        language TEXT NOT NULL,
+        target TEXT NOT NULL,
+        meaning TEXT DEFAULT '',
+        reading TEXT DEFAULT '',
+        ipa TEXT DEFAULT '',
+        status TEXT DEFAULT 'new',
+        payload TEXT DEFAULT '{}',
+        created_at TEXT DEFAULT CURRENT_TIMESTAMP
+    )""",
+    """CREATE TABLE IF NOT EXISTS sound_events (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        language TEXT NOT NULL,
+        key TEXT NOT NULL,
+        title TEXT NOT NULL,
+        symbol TEXT DEFAULT '',
+        tag TEXT DEFAULT 'care',
+        tip TEXT DEFAULT '',
+        outcome TEXT NOT NULL,
+        created_at TEXT DEFAULT CURRENT_TIMESTAMP
+    )""",
+)
+
+# created_at stays TEXT in the same "YYYY-MM-DD HH:MM:SS" (UTC) form SQLite produced, so the app and
+# the MCP tools see identical values on both databases.
+_NOW = "to_char(timezone('utc', now()), 'YYYY-MM-DD HH24:MI:SS')"
+_PG_DDL = (
+    f"""CREATE TABLE IF NOT EXISTS phrases (
+        id BIGSERIAL PRIMARY KEY,
+        language TEXT NOT NULL,
+        target TEXT NOT NULL,
+        meaning TEXT DEFAULT '',
+        reading TEXT DEFAULT '',
+        ipa TEXT DEFAULT '',
+        status TEXT DEFAULT 'new',
+        payload TEXT DEFAULT '{{}}',
+        created_at TEXT DEFAULT {_NOW}
+    )""",
+    f"""CREATE TABLE IF NOT EXISTS sound_events (
+        id BIGSERIAL PRIMARY KEY,
+        language TEXT NOT NULL,
+        key TEXT NOT NULL,
+        title TEXT NOT NULL,
+        symbol TEXT DEFAULT '',
+        tag TEXT DEFAULT 'care',
+        tip TEXT DEFAULT '',
+        outcome TEXT NOT NULL,
+        created_at TEXT DEFAULT {_NOW}
+    )""",
+    "CREATE INDEX IF NOT EXISTS phrases_language_idx ON phrases (language)",
+    "CREATE INDEX IF NOT EXISTS sound_events_language_idx ON sound_events (language, key)",
+)
+
+
 def init() -> None:
     with db() as c:
-        c.execute(
-            """CREATE TABLE IF NOT EXISTS phrases (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                language TEXT NOT NULL,
-                target TEXT NOT NULL,
-                meaning TEXT DEFAULT '',
-                reading TEXT DEFAULT '',
-                ipa TEXT DEFAULT '',
-                status TEXT DEFAULT 'new',
-                payload TEXT DEFAULT '{}',
-                created_at TEXT DEFAULT CURRENT_TIMESTAMP
-            )"""
-        )
-        c.execute(
-            """CREATE TABLE IF NOT EXISTS sound_events (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                language TEXT NOT NULL,
-                key TEXT NOT NULL,
-                title TEXT NOT NULL,
-                symbol TEXT DEFAULT '',
-                tag TEXT DEFAULT 'care',
-                tip TEXT DEFAULT '',
-                outcome TEXT NOT NULL,
-                created_at TEXT DEFAULT CURRENT_TIMESTAMP
-            )"""
-        )
+        for stmt in _PG_DDL if USE_PG else _SQLITE_DDL:
+            c.execute(stmt)
 
 
-def _row(r: sqlite3.Row) -> dict:
+def _row(r) -> dict:
     d = dict(r)
     d["payload"] = json.loads(d.get("payload") or "{}")
     return d
@@ -77,7 +160,7 @@ def add_phrase(p: dict) -> dict:
         ).fetchone()
         if existing:
             return _row(existing)
-        cur = c.execute(
+        new_id = c.insert_id(
             "INSERT INTO phrases (language, target, meaning, reading, ipa, payload) VALUES (?,?,?,?,?,?)",
             (
                 p["language"],
@@ -88,7 +171,7 @@ def add_phrase(p: dict) -> dict:
                 json.dumps(p.get("payload", {}), ensure_ascii=False),
             ),
         )
-        row = c.execute("SELECT * FROM phrases WHERE id=?", (cur.lastrowid,)).fetchone()
+        row = c.execute("SELECT * FROM phrases WHERE id=?", (new_id,)).fetchone()
     return _row(row)
 
 
