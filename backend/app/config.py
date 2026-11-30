@@ -26,6 +26,8 @@ class Settings:
         ]
         # Set a long random MCP_TOKEN to expose the MCP server at /mcp (off when empty).
         self.mcp_token = os.getenv("MCP_TOKEN", "").strip()
+        # Postgres connection string (postgresql://...). Empty = local SQLite file in backend/data.
+        self.database_url = os.getenv("DATABASE_URL", "").strip()
         self.data_dir = BASE_DIR / "data"
         self.cache_dir = self.data_dir / "tts_cache"
         self.data_dir.mkdir(exist_ok=True)

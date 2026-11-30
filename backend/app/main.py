@@ -69,7 +69,7 @@ async def _read_audio(audio: UploadFile) -> bytes:
 
 @app.get("/api/health")
 def health():
-    return {"ok": True, "mock": settings.mock, "azure": settings.azure}
+    return {"ok": True, "mock": settings.mock, "azure": settings.azure, "db": store.backend()}
 
 
 @app.get("/api/languages")

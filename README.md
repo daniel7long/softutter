@@ -73,6 +73,23 @@ My sounds tracker, save phrases and scaffold sentences. Tools: `list_languages`,
 - **Only an OpenAI key?** `python examples/ask_softutter.py "What should I practice today?"` asks OpenAI's Responses API
   to use the deployed MCP server.
 
+## Keeping your data (Postgres)
+
+By default SoftUtter stores the phrasebook and My sounds in a SQLite file (`backend/data/softutter.db`). That is
+perfect locally, but hosts with an ephemeral disk (such as Render's free plan) wipe the file on every redeploy
+and restart. To keep your data there, point the backend at a Postgres database:
+
+1. Create a free Postgres database (for example on [Neon](https://neon.tech) or [Supabase](https://supabase.com))
+   and copy its connection string. It looks like `postgresql://user:password@host/dbname?sslmode=require`.
+   On Supabase use the **Session pooler** string, because Render's free plan may not reach the direct IPv6 host.
+2. On the host (Render: service, Environment), add `DATABASE_URL` with that string. Redeploy.
+3. Open `/api/health`: it should now show `"db": "postgres"`. The tables are created on first start.
+
+With no `DATABASE_URL` nothing changes: it keeps using SQLite. A `DATABASE_URL` that is not a Postgres URL stops the
+server at startup on purpose, so data is never silently written to a disk that gets wiped. Existing SQLite data is not
+copied over; on a wiped host there was nothing to keep. Free database tiers have their own limits (for example idle
+pausing or size caps): check the provider's current terms.
+
 ## Known limits
 
 - IPA, tips and demo content are model/sample output: have a native speaker or linguist spot-check each language.
