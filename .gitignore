@@ -6,7 +6,5 @@ __pycache__/
 .env
 backend/data/
 .DS_Store
-'n*.zip'n_update/
-n*.zip
-
 *.zip
+_update/
